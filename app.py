@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -7,7 +7,7 @@ import requests
 import streamlit as st
 
 st.set_page_config(
-    page_title="Forex Market Assistant - Multi-Timeframe Terminal",
+    page_title="Forex Market Assistant - Capital & Lot Calculator",
     page_icon="💱",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -39,6 +39,14 @@ st.markdown(
         padding-bottom: 8px;
         margin-bottom: 12px;
     }
+    .lot-box {
+        background-color: #0B1320;
+        border: 1px solid #1E3A5F;
+        border-radius: 8px;
+        padding: 14px 18px;
+        margin-top: 12px;
+        color: #E2E8F0;
+    }
 </style>
 """,
     unsafe_allow_html=True,
@@ -52,6 +60,54 @@ FOREX_PAIRS = {
     "USDJPY": {"base": "USD", "quote": "JPY", "pip": 0.01, "dec": 3, "spread_pips": 1.5},
     "USDCAD": {"base": "USD", "quote": "CAD", "pip": 0.0001, "dec": 5, "spread_pips": 1.8},
 }
+
+
+def calculate_position_size(
+    pair_key: str,
+    capital_usd: float,
+    risk_pct: float,
+    entry_price: float,
+    sl_price: float,
+) -> dict:
+  """Tính số tiền rủi ro ($) và khối lượng (lot chuẩn) theo khoảng cách Entry - SL."""
+  risk_usd = max(0.0, capital_usd * (risk_pct / 100.0))
+  sl_dist = abs(entry_price - sl_price)
+  if sl_dist <= 0 or entry_price <= 0 or risk_usd <= 0:
+    return {
+        "risk_usd": round(risk_usd, 2),
+        "sl_dist": 0.0,
+        "sl_pips": 0.0,
+        "lot_std": 0.0,
+        "lot_cent": 0.0,
+    }
+
+  meta = FOREX_PAIRS[pair_key]
+  pip_size = meta["pip"]
+  sl_pips = sl_dist / pip_size
+
+  if pair_key.startswith("XAUUSD"):
+    # 1 lot vàng = 100 oz -> biến động $1/oz = $100/lot
+    usd_per_lot_for_dist = sl_dist * 100.0
+  elif meta["quote"] == "USD":
+    # 1 lot forex quote USD = 100,000 đơn vị -> 1 pip (0.0001) = $10/lot
+    usd_per_lot_for_dist = sl_pips * 10.0
+  else:
+    # Quy đổi xấp xỉ cho cặp có quote không phải USD (VD: USDJPY, USDCAD)
+    pip_val_in_quote = sl_pips * (1000.0 if meta["quote"] == "JPY" else 10.0)
+    usd_per_lot_for_dist = pip_val_in_quote / entry_price
+
+  lot_std = risk_usd / usd_per_lot_for_dist if usd_per_lot_for_dist > 0 else 0.0
+  lot_std_rounded = round(float(np.clip(lot_std, 0.01, 100.0)), 2)
+  # Tài khoản Cent (100 cent = $1) quy ước lot cent tương ứng
+  lot_cent_rounded = round(lot_std_rounded * 100.0, 2)
+
+  return {
+      "risk_usd": round(risk_usd, 2),
+      "sl_dist": round(sl_dist, meta["dec"]),
+      "sl_pips": round(sl_pips, 1),
+      "lot_std": lot_std_rounded,
+      "lot_cent": lot_cent_rounded,
+  }
 
 
 # ==========================================
@@ -91,7 +147,6 @@ def _generate_forex_fallback(pair_key: str, bars: int = 120, step_scale: float =
 
 @st.cache_data(ttl=90)
 def fetch_forex_ohlc(pair_key: str, tf: str = "H1", bars: int = 120) -> pd.DataFrame:
-  """Lấy dữ liệu nến từ CryptoCompare public endpoint cho cặp base/quote, kèm dự phòng chuẩn."""
   meta = FOREX_PAIRS[pair_key]
   fsym = meta["base"]
   tsym = meta["quote"]
@@ -130,7 +185,7 @@ def fetch_forex_ohlc(pair_key: str, tf: str = "H1", bars: int = 120) -> pd.DataF
 
 
 # ==========================================
-# 2. TÍNH CHỈ BÁO KỸ THUẬT ĐA KHUNG (RSI, ADX, ATR, MA, VOLUME, LIQUIDITY)
+# 2. TÍNH CHỈ BÁO KỸ THUẬT ĐA KHUNG & TRỢ LÝ MARKET
 # ==========================================
 def compute_forex_tf_metrics(df: pd.DataFrame, pair_key: str) -> dict:
   meta = FOREX_PAIRS[pair_key]
@@ -156,7 +211,6 @@ def compute_forex_tf_metrics(df: pd.DataFrame, pair_key: str) -> dict:
   low = d["low"].astype(float)
   vol = d["volume"].astype(float)
 
-  # 1. RSI (14)
   delta = close.diff()
   gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
   loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
@@ -164,7 +218,6 @@ def compute_forex_tf_metrics(df: pd.DataFrame, pair_key: str) -> dict:
   rsi_s = 100 - (100 / (1 + rs))
   rsi = float(rsi_s.iloc[-1]) if pd.notna(rsi_s.iloc[-1]) else 50.0
 
-  # 2. ATR (14)
   tr = pd.concat(
       [(high - low), (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
       axis=1,
@@ -172,7 +225,6 @@ def compute_forex_tf_metrics(df: pd.DataFrame, pair_key: str) -> dict:
   atr_s = tr.ewm(alpha=1 / 14, adjust=False).mean()
   atr = float(atr_s.iloc[-1]) if pd.notna(atr_s.iloc[-1]) else pip * 20
 
-  # 3. ADX (14)
   up_m = high.diff()
   down_m = -low.diff()
   plus_dm = np.where((up_m > down_m) & (up_m > 0), up_m, 0.0)
@@ -184,7 +236,6 @@ def compute_forex_tf_metrics(df: pd.DataFrame, pair_key: str) -> dict:
   adx_s = dx.ewm(alpha=1 / 14, adjust=False).mean()
   adx = float(adx_s.iloc[-1]) if pd.notna(adx_s.iloc[-1]) else 20.0
 
-  # 4. MA Trend (EMA 20 vs EMA 50)
   ema20 = float(close.ewm(span=min(20, len(d)), adjust=False).mean().iloc[-1])
   ema50 = float(close.ewm(span=min(50, len(d)), adjust=False).mean().iloc[-1])
   curr_p = float(close.iloc[-1])
@@ -195,7 +246,6 @@ def compute_forex_tf_metrics(df: pd.DataFrame, pair_key: str) -> dict:
   else:
     ma_str = "GIẰNG CO"
 
-  # 5. VOLUME
   avg_v = float(vol.tail(20).mean())
   cur_v = float(vol.iloc[-1])
   if avg_v > 0 and cur_v >= avg_v * 1.35:
@@ -205,7 +255,6 @@ def compute_forex_tf_metrics(df: pd.DataFrame, pair_key: str) -> dict:
   else:
     vol_str = "VỪA"
 
-  # 6. LIQUIDITY (Quét đỉnh/đáy 20 nến trước)
   hi_20 = float(high.iloc[-21:-1].max())
   lo_20 = float(low.iloc[-21:-1].min())
   if curr_p > hi_20:
@@ -236,7 +285,7 @@ def compute_forex_tf_metrics(df: pd.DataFrame, pair_key: str) -> dict:
   }
 
 
-def render_forex_assistant_board(pair_key: str):
+def render_forex_assistant_board(pair_key: str, capital_usd: float, risk_pct: float):
   meta = FOREX_PAIRS[pair_key]
   dec = meta["dec"]
   tfs = ["M5", "M15", "M30", "H1", "H4", "D1"]
@@ -252,7 +301,12 @@ def render_forex_assistant_board(pair_key: str):
   h1_adx = metrics["H1"]["ADX"]
   h1_atr = metrics["H1"]["ATR"]
 
+  has_setup = False
+  entry = curr_p
+  sl = curr_p
+
   if bull_pct >= 60 and h1_adx >= 22:
+    has_setup = True
     state = "XU HƯỚNG TĂNG (PHE MUA ƯU THẾ)"
     adv1 = "Đa khung ưu tiên phe Mua, cấu trúc động lượng hỗ trợ kịch bản tăng."
     adv2 = "Khuyến nghị: Canh nhịp hồi về hỗ trợ / EMA20 khung M15-H1 để vào BUY."
@@ -263,6 +317,7 @@ def render_forex_assistant_board(pair_key: str):
     entry_str = f"BUY {pair_key.split()[0]} @ {entry:,.{dec}f}"
     sl_str, tp1_str, tp2_str = f"{sl:,.{dec}f}", f"{tp1:,.{dec}f}", f"{tp2:,.{dec}f}"
   elif bear_pct >= 60 and h1_adx >= 22:
+    has_setup = True
     state = "XU HƯỚNG GIẢM (PHE BÁN ƯU THẾ)"
     adv1 = "Áp lực bán chiếm ưu thế trên các khung thời gian chủ đạo."
     adv2 = "Khuyến nghị: Canh nhịp hồi lên vùng kháng cự / EMA20 để vào SELL."
@@ -326,6 +381,26 @@ def render_forex_assistant_board(pair_key: str):
           <div style="color:#FF3B30; font-weight:700;">SL: {sl_str}</div>
           <div style="color:#00C853; font-weight:700;">TP1: {tp1_str}</div>
           <div style="color:#FACC15; font-weight:700;">TP2: {tp2_str}</div>
+        </div>
+      </div>
+      """,
+      unsafe_allow_html=True,
+  )
+
+  # Khối tính khối lượng theo vốn nhập vào
+  sl_ref = sl if has_setup else round(curr_p - 1.5 * h1_atr, dec)
+  lot_info = calculate_position_size(pair_key, capital_usd, risk_pct, curr_p, sl_ref)
+
+  st.markdown(
+      f"""
+      <div class="lot-box">
+        <div style="font-weight:700; color:#38BDF8; margin-bottom:6px;">
+          💼 TÍNH KHỐI LƯỢNG THEO VỐN (${capital_usd:,.2f} | Rủi ro {risk_pct:.1f}% = ${lot_info['risk_usd']:,.2f})
+        </div>
+        <div>
+          • Khoảng cách SL tham chiếu: <b>{lot_info['sl_dist']:.{dec}f}</b> ({lot_info['sl_pips']:.1f} pips)<br>
+          • Khối lượng đề xuất (Tài khoản USD chuẩn): <b style="color:#00C853; font-size:16px;">{lot_info['lot_std']:.2f} Lot</b><br>
+          • Quy đổi tương đương (Tài khoản Cent): <b style="color:#FACC15;">{lot_info['lot_cent']:.2f} Cent Lot</b>
         </div>
       </div>
       """,
@@ -407,6 +482,23 @@ with st.sidebar:
   chart_tf = st.selectbox("Khung thời gian biểu đồ:", options=["M5", "M15", "M30", "H1", "H4", "D1"], index=3)
   show_ema = st.checkbox("Hiển thị EMA 20 & EMA 50", value=True)
 
+  st.divider()
+  st.markdown("#### 💼 Quản Trị Vốn & Khối Lượng")
+  capital_usd = st.number_input(
+      "Vốn tài khoản (USD):",
+      min_value=1.0,
+      max_value=10_000_000.0,
+      value=1000.0,
+      step=50.0,
+  )
+  risk_pct = st.slider(
+      "Rủi ro mỗi lệnh (% vốn):",
+      min_value=0.1,
+      max_value=10.0,
+      value=1.0,
+      step=0.1,
+  )
+
 st.title("💱 Web App Phân Tích Forex & Trợ Lý Market Đa Khung Thời Gian")
 
 df_chart = fetch_forex_ohlc(selected_pair, tf=chart_tf, bars=120)
@@ -421,9 +513,9 @@ if not df_chart.empty:
   m1, m2, m3, m4 = st.columns(4)
   m1.metric("Cặp giao dịch", selected_pair)
   m2.metric("Giá hiện tại", f"{cur_val:,.{dec_p}f}", delta=f"{chg_val:+.{dec_p}f} ({chg_pct:+.2f}%)")
-  m3.metric("Đỉnh / Đáy nến gần nhất", f"{df_chart['high'].iloc[-1]:,.{dec_p}f} / {df_chart['low'].iloc[-1]:,.{dec_p}f}")
+  m3.metric("Vốn / Rủi ro lệnh", f"${capital_usd:,.0f}", delta=f"{risk_pct:.1f}% (${capital_usd*risk_pct/100:,.2f})")
   m4.metric("Spread tham chiếu", f"{FOREX_PAIRS[selected_pair]['spread_pips']:.1f} pips")
 
 render_forex_chart(df_chart, selected_pair, chart_tf, show_ema=show_ema)
 st.markdown("---")
-render_forex_assistant_board(selected_pair)
+render_forex_assistant_board(selected_pair, capital_usd=capital_usd, risk_pct=risk_pct)
