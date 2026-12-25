@@ -6,7 +6,7 @@ import requests
 import streamlit as st
 
 st.set_page_config(
-    page_title="Crypto Radar 10s — Signal Engine & Risk Control",
+    page_title="Crypto Assistant 10s — Signal, Risk & Session Log",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -61,7 +61,7 @@ st.markdown(
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
-# Top 10 đồng coin vốn hóa lớn biến động (loại trừ stablecoin neo giá USD)
+# Top 10 đồng coin vốn hóa lớn biến động (tách riêng stablecoin neo giá USD)
 CRYPTO_PAIRS = {
     "BTCUSDT": {"name": "Bitcoin", "mcap": "$990.4B", "dec": 2, "fallback": 49254.0},
     "ETHUSDT": {"name": "Ethereum", "mcap": "$190.8B", "dec": 2, "fallback": 1560.0},
@@ -74,6 +74,9 @@ CRYPTO_PAIRS = {
     "LEOUSDT": {"name": "UNUS SED LEO", "mcap": "$8.2B", "dec": 2, "fallback": 8.89},
     "DOGEUSDT": {"name": "Dogecoin", "mcap": "$7.9B", "dec": 5, "fallback": 0.05000},
 }
+
+if "trade_log" not in st.session_state:
+    st.session_state.trade_log = []
 
 
 # ==========================================
@@ -162,14 +165,14 @@ def fetch_news_10s(symbol: str) -> list[dict]:
 
     now_str = datetime.now().strftime("%H:%M:%S")
     return [
-        {"title": f"Theo dõi biến động thanh khoản và khối lượng giao dịch {coin_kw}", "time": now_str, "link": "", "match": True},
-        {"title": "Thị trường tài sản số biến động theo kỳ vọng thanh khoản vĩ mô và dòng tiền phái sinh", "time": now_str, "link": "", "match": False},
-        {"title": "Kiểm soát đòn bẩy và ngưỡng dừng lỗ trước các nhịp biến động mạnh", "time": now_str, "link": "", "match": False},
+        {"title": f"Theo dõi thanh khoản, dòng tiền và khối lượng giao dịch {coin_kw}", "time": now_str, "link": "", "match": True},
+        {"title": "Thị trường tài sản số biến động theo kỳ vọng thanh khoản vĩ mô và phái sinh", "time": now_str, "link": "", "match": False},
+        {"title": "Giữ kỷ luật dừng lỗ và kiểm soát đòn bẩy khi biên độ biến động giãn mạnh", "time": now_str, "link": "", "match": False},
     ]
 
 
 # ==========================================
-# 2. ĐỘNG CƠ TÍN HIỆU, DỰ BÁO & BỘ LỌC RỦI RO CÁ NHÂN
+# 2. ĐỘNG CƠ TÍN HIỆU, LỌC HTF & RỦI RO CÁ NHÂN
 # ==========================================
 def compute_tf_snapshot(df: pd.DataFrame, dec: int) -> dict:
     d = df.copy().reset_index(drop=True)
@@ -247,6 +250,7 @@ def analyze_symbol(
     max_sl_pct: float,
     max_lev: int,
     min_adx: int,
+    htf_align_on: bool,
 ) -> dict:
     meta = CRYPTO_PAIRS[symbol]
     dec = meta["dec"]
@@ -269,7 +273,10 @@ def analyze_symbol(
     rsi = float((100 - (100 / (1 + rs))).iloc[-1])
 
     tr = pd.concat([(high - low), (high - close.shift(1)).abs(), (low - close.shift(1)).abs()], axis=1).max(axis=1)
-    atr = max(float(tr.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]), curr_p * 0.002)
+    atr_series = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    atr = max(float(atr_series.iloc[-1]), curr_p * 0.002)
+    atr_avg = max(float(atr_series.tail(25).mean()), curr_p * 0.002)
+    atr_spike = atr >= atr_avg * 1.45
 
     up_m = high.diff()
     down_m = -low.diff()
@@ -279,6 +286,13 @@ def analyze_symbol(
     minus_di = 100 * (pd.Series(minus_dm).ewm(alpha=1 / 14, adjust=False).mean() / atr)
     dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(20.0)
     adx = float(dx.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1])
+
+    # Xu hướng khung lớn (1h hoặc 4h)
+    htf_df, _ = fetch_klines_10s(symbol, interval="4h" if tf in ("5m", "15m", "1h") else "1d", limit=80)
+    htf_c = htf_df["close"].astype(float)
+    htf_ema20 = float(htf_c.ewm(span=20, adjust=False).mean().iloc[-1])
+    htf_ema50 = float(htf_c.ewm(span=50, adjust=False).mean().iloc[-1])
+    htf_bull = float(htf_c.iloc[-1]) > htf_ema20 and htf_ema20 >= htf_ema50
 
     h_mult = {"Ngắn hạn (Scalp / Swing)": 1.0, "Trung hạn (Vài tuần)": 2.0, "Dài hạn (Tích lũy)": 4.0}.get(horizon, 1.0)
 
@@ -304,12 +318,17 @@ def analyze_symbol(
     buy_ratio = round(buy_ratio, 1)
 
     if mom_score >= 35 and rsi < 75:
-        action = "NÊN MUA"
-        color = "#10B981"
+        if htf_align_on and not htf_bull:
+            action = "CHỜ (NGƯỢC XU HƯỚNG KHUNG LỚN)"
+            color = "#F59E0B"
+            advice = "Tín hiệu khung nhỏ nghiêng mua nhưng khung lớn chưa đồng thuận tăng; ưu tiên chờ xác nhận thêm."
+        else:
+            action = "NÊN MUA"
+            color = "#10B981"
+            advice = "Cấu trúc giá và động lượng ưu tiên phe mua. Có thể cân nhắc chia phần tại nhịp điều chỉnh gần hỗ trợ."
         sl_price = max(curr_p - sl_dist, 0.0)
         tp1_price = curr_p + 2.0 * atr * min(h_mult, 2.2)
         tp2_price = curr_p + 3.5 * atr * min(h_mult, 2.8)
-        advice = "Cấu trúc giá và động lượng ưu tiên phe mua. Có thể cân nhắc mua chia phần tại nhịp điều chỉnh gần hỗ trợ."
     elif mom_score <= -35 and rsi > 25:
         action = "KHÔNG NÊN MUA"
         color = "#EF4444"
@@ -333,6 +352,8 @@ def analyze_symbol(
             risk_reasons.append(f"Đòn bẩy {leverage}x > giới hạn {max_lev}x")
         if adx < min_adx:
             risk_reasons.append(f"ADX {adx:.1f} < ngưỡng tối thiểu {min_adx}")
+        if atr_spike:
+            risk_reasons.append("ATR giãn đột biến (biến động giật mạnh)")
 
     risk_passed = len(risk_reasons) == 0
     if use_risk_filter and not risk_passed and action == "NÊN MUA":
@@ -363,8 +384,8 @@ def analyze_symbol(
         "rsi": round(rsi, 1),
         "adx": round(adx, 1),
         "atr": round(atr, dec),
-        "ema20": round(ema20, dec),
-        "ema50": round(ema50, dec),
+        "atr_spike": atr_spike,
+        "htf_bull": htf_bull,
         "sl_dist": sl_dist,
         "sl_pct": round(sl_pct, 2),
         "sl_price": round(sl_price, dec),
@@ -386,7 +407,7 @@ def analyze_symbol(
 # 3. SIDEBAR ĐIỀU KHIỂN, BỘ LỌC RỦI RO & QUẢN TRỊ VỐN
 # ==========================================
 with st.sidebar:
-    st.title("⚡ Crypto Radar 10s")
+    st.title("⚡ Crypto Assistant 10s")
     selected_pair = st.selectbox("1️⃣ Cặp Crypto trọng tâm:", options=list(CRYPTO_PAIRS.keys()), index=0)
     selected_tf = st.selectbox("2️⃣ Khung thời gian phân tích:", options=["5m", "15m", "1h", "4h", "1d"], index=1)
     horizon = st.selectbox(
@@ -402,6 +423,7 @@ with st.sidebar:
     st.divider()
     st.markdown("#### 🛡️ Bộ Lọc Ngưỡng Rủi Ro Cá Nhân")
     use_risk_filter = st.checkbox("Áp dụng bộ lọc ngưỡng rủi ro", value=True)
+    htf_align_on = st.checkbox("Yêu cầu đồng thuận xu hướng khung lớn", value=True)
     max_sl_pct = st.slider("Ngưỡng SL tối đa (%):", min_value=0.5, max_value=15.0, value=3.0, step=0.5)
     max_lev = st.slider("Đòn bẩy tối đa cá nhân (x):", min_value=1, max_value=50, value=10, step=1)
     min_adx = st.slider("Ngưỡng ADX tối thiểu:", min_value=10, max_value=45, value=20, step=1)
@@ -414,14 +436,14 @@ with st.sidebar:
     daily_target_usd = st.number_input("Mục tiêu lợi nhuận ngày (USDT):", min_value=1.0, max_value=1_000_000.0, value=20.0, step=5.0)
     realized_today_usd = st.number_input("Lợi nhuận đã ghi nhận hôm nay (USDT):", min_value=-100_000.0, max_value=1_000_000.0, value=0.0, step=5.0)
 
-st.title("⚡ Crypto Signal & Risk Terminal (Top 10 Vốn Hóa — Cập Nhật 10s)")
-st.caption("Không biểu đồ nặng nề • Tập trung tín hiệu đa khung 10s, dự báo ngắn hạn, bộ lọc rủi ro cá nhân, tính khối lượng và bảng phân bổ.")
+st.title("⚡ Trợ Lý Market Tiền Mã Hóa — Tín Hiệu 10s, Bộ Lọc Rủi Ro & Nhật Ký Phiên")
+st.caption("Không biểu đồ nặng nề • Tối ưu tốc độ quét 10s, lọc khung lớn & ngưỡng rủi ro cá nhân, tính khối lượng và xuất dữ liệu CSV.")
 
 interval_sec = 10 if auto_10s else None
 
 
 @st.fragment(run_every=interval_sec)
-def live_signal_engine(
+def live_assistant_workspace(
     symbol: str,
     tf: str,
     inv_horizon: str,
@@ -429,6 +451,7 @@ def live_signal_engine(
     r_pct: float,
     lev: int,
     filter_on: bool,
+    htf_on: bool,
     sl_cap_pct: float,
     lev_cap: int,
     adx_floor: int,
@@ -436,13 +459,17 @@ def live_signal_engine(
     pnl_day: float,
 ):
     all_analyses = {
-        sym: analyze_symbol(sym, tf, inv_horizon, cap_usdt, r_pct, lev, filter_on, sl_cap_pct, lev_cap, adx_floor)
+        sym: analyze_symbol(sym, tf, inv_horizon, cap_usdt, r_pct, lev, filter_on, sl_cap_pct, lev_cap, adx_floor, htf_on)
         for sym in CRYPTO_PAIRS
     }
     res = all_analyses[symbol]
     news_items = fetch_news_10s(symbol)
     dec = res["dec"]
     now_str = datetime.now().strftime("%H:%M:%S - %d/%m/%Y")
+
+    # Cảnh báo khi đạt mục tiêu lợi nhuận ngày
+    if pnl_day >= target_day:
+        st.success(f"🎯 **ĐÃ ĐẠT MỤC TIÊU LỢI NHUẬN NGÀY (${pnl_day:+,.2f} / ${target_day:,.2f} USDT)!** Cân nhắc dừng giao dịch hoặc giảm rủi ro để bảo toàn thành quả phiên hôm nay.")
 
     # 1. Banner ý kiến đầu tư & trạng thái
     st.markdown(
@@ -453,7 +480,7 @@ def live_signal_engine(
             </div>
             <div style="color: #E5E7EB; margin-top: 6px; line-height: 1.6;">{res['advice']}</div>
             <div style="color: #9CA3AF; font-size: 12px; margin-top: 8px;">
-                Cập nhật 10s lúc: <b>{now_str}</b> • Nguồn giá: <b>{'Binance Live' if res['is_live'] else 'Dự phòng mô phỏng'}</b>
+                Cập nhật 10s lúc: <b>{now_str}</b> • Khung lớn: <b>{'Đồng thuận tăng' if res['htf_bull'] else 'Chưa xác nhận tăng'}</b> • Nguồn giá: <b>{'Binance Live' if res['is_live'] else 'Dự phòng mô phỏng'}</b>
             </div>
         </div>
         """,
@@ -494,9 +521,24 @@ def live_signal_engine(
 
     if filter_on:
         if res["risk_passed"]:
-            st.success("✅ Bộ lọc ngưỡng rủi ro cá nhân: ĐẠT (SL %, đòn bẩy và ADX nằm trong giới hạn cho phép).")
+            st.success("✅ Bộ lọc ngưỡng rủi ro cá nhân: ĐẠT (SL %, đòn bẩy, ADX và biên độ ATR nằm trong giới hạn cho phép).")
         else:
-            st.warning("⚠️ Bộ lọc ngưỡng rủi ro cá nhân phát hiện vượt ngưỡng: " + " • ".join(res["risk_reasons"]))
+            st.warning("⚠️ Bộ lọc ngưỡng rủi ro cá nhân phát hiện cảnh báo: " + " • ".join(res["risk_reasons"]))
+
+    # Nút lưu nhanh tín hiệu vào nhật ký phiên
+    if st.button(f"📝 Lưu kèo {symbol} ({res['action']}) vào nhật ký phiên"):
+        st.session_state.trade_log.append({
+            "Thời gian": datetime.now().strftime("%H:%M:%S"),
+            "Cặp": symbol,
+            "Khung": tf,
+            "Trạng thái": res["action"],
+            "Giá tham chiếu": res["curr_p"],
+            "SL": res["sl_price"],
+            "TP1": res["tp1_price"],
+            "Khối lượng": round(res["qty"], 4),
+            "Rủi ro ($)": res["risk_usd"],
+        })
+        st.toast(f"Đã lưu kèo {symbol} vào nhật ký phiên.")
 
     # 4. Ma trận đa khung thời gian & Tin tức cập nhật 10s
     col_mtf, col_news = st.columns([1.35, 1.0])
@@ -560,7 +602,8 @@ def live_signal_engine(
             "Trạng thái": item_res["action"],
             "Ngưỡng rủi ro": "Đạt" if item_res["risk_passed"] else "Vượt ngưỡng",
         })
-    st.dataframe(pd.DataFrame(radar_rows), use_container_width=True, hide_index=True)
+    df_radar = pd.DataFrame(radar_rows)
+    st.dataframe(df_radar, use_container_width=True, hide_index=True)
 
     # 6. Bảng 10 đồng coin vốn hóa thị trường: Giá hiện tại, Giá mua, Giá bán, Tỷ trọng mua / bán & Vốn phân bổ
     st.markdown("---")
@@ -582,10 +625,44 @@ def live_signal_engine(
             "Tỷ trọng mua / bán": f"Mua {item_res['buy_ratio']:.1f}% / Bán {item_res['sell_ratio']:.1f}%",
             "Vốn phân bổ Mua / Bán": f"${buy_alloc_usd:,.1f} / ${sell_alloc_usd:,.1f}",
         })
-    st.dataframe(pd.DataFrame(mcap_rows), use_container_width=True, hide_index=True)
+    df_mcap = pd.DataFrame(mcap_rows)
+    st.dataframe(df_mcap, use_container_width=True, hide_index=True)
+
+    # 7. Nhật ký phiên giao dịch & xuất CSV
+    st.markdown("---")
+    st.subheader("📓 Nhật Ký Kèo / Lệnh Trong Phiên & Xuất Dữ Liệu CSV")
+    if st.session_state.trade_log:
+        df_log = pd.DataFrame(st.session_state.trade_log)
+        st.dataframe(df_log, use_container_width=True, hide_index=True)
+        st.download_button(
+            "⬇️ Tải Nhật ký phiên (.csv)",
+            data=df_log.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"crypto_session_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            mime="text/csv",
+        )
+    else:
+        st.caption("Chưa có kèo nào được lưu trong phiên. Bấm nút **Lưu kèo** ở phía trên khi thấy tín hiệu phù hợp.")
+
+    d_col1, d_col2 = st.columns(2)
+    with d_col1:
+        st.download_button(
+            "⬇️ Tải bảng Radar 10s (.csv)",
+            data=df_radar.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"crypto_radar_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with d_col2:
+        st.download_button(
+            "⬇️ Tải bảng Top 10 Vốn hóa (.csv)",
+            data=df_mcap.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"crypto_top10_mcap_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
 
 
-live_signal_engine(
+live_assistant_workspace(
     selected_pair,
     selected_tf,
     horizon,
@@ -593,6 +670,7 @@ live_signal_engine(
     risk_pct,
     leverage,
     use_risk_filter,
+    htf_align_on,
     max_sl_pct,
     max_lev,
     min_adx,
