@@ -1,4 +1,5 @@
 from datetime import datetime
+import xml.etree.ElementTree as ET
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -7,8 +8,8 @@ import requests
 import streamlit as st
 
 st.set_page_config(
-    page_title="Forex Market Assistant - Capital & Lot Calculator",
-    page_icon="💱",
+    page_title="Crypto Terminal — Theo Dõi, Góc Nhìn Đầu Tư & Quản Trị Vốn",
+    page_icon="🪙",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -22,500 +23,586 @@ st.markdown(
         padding: 12px 16px;
         border-radius: 10px;
     }
+    .signal-banner {
+        border-radius: 10px;
+        padding: 16px 20px;
+        border: 1px solid #30363D;
+        background-color: #0D1117;
+        margin-bottom: 12px;
+    }
     .assistant-box {
         background-color: #05070A;
         border: 1px solid #2A2E39;
-        border-radius: 8px;
-        padding: 18px 20px;
+        border-radius: 10px;
+        padding: 18px 22px;
         font-family: 'Consolas', 'Courier New', monospace;
         color: #E5E7EB;
         margin-top: 10px;
     }
     .assistant-title {
         color: #38BDF8;
-        font-size: 17px;
+        font-size: 16px;
         font-weight: 700;
         border-bottom: 1px solid #1F2937;
         padding-bottom: 8px;
         margin-bottom: 12px;
     }
-    .lot-box {
+    .risk-card {
         background-color: #0B1320;
         border: 1px solid #1E3A5F;
-        border-radius: 8px;
-        padding: 14px 18px;
+        border-radius: 10px;
+        padding: 16px 20px;
         margin-top: 12px;
         color: #E2E8F0;
+        line-height: 1.7;
+    }
+    .news-item {
+        background-color: #0B1018;
+        border: 1px solid #232A36;
+        border-left: 4px solid #38BDF8;
+        border-radius: 8px;
+        padding: 10px 14px;
+        margin-bottom: 8px;
     }
 </style>
 """,
     unsafe_allow_html=True,
 )
 
-FOREX_PAIRS = {
-    "XAUUSD (Vàng / USD)": {"base": "XAU", "quote": "USD", "pip": 0.1, "dec": 2, "spread_pips": 18.0},
-    "EURUSD": {"base": "EUR", "quote": "USD", "pip": 0.0001, "dec": 5, "spread_pips": 1.2},
-    "AUDUSD": {"base": "AUD", "quote": "USD", "pip": 0.0001, "dec": 5, "spread_pips": 1.4},
-    "GBPUSD": {"base": "GBP", "quote": "USD", "pip": 0.0001, "dec": 5, "spread_pips": 1.6},
-    "USDJPY": {"base": "USD", "quote": "JPY", "pip": 0.01, "dec": 3, "spread_pips": 1.5},
-    "USDCAD": {"base": "USD", "quote": "CAD", "pip": 0.0001, "dec": 5, "spread_pips": 1.8},
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+CRYPTO_PAIRS = {
+    "BTCUSDT": {"name": "Bitcoin", "dec": 2, "fallback": 92500.0},
+    "ETHUSDT": {"name": "Ethereum", "dec": 2, "fallback": 3180.0},
+    "SOLUSDT": {"name": "Solana", "dec": 2, "fallback": 195.0},
+    "BNBUSDT": {"name": "BNB", "dec": 2, "fallback": 640.0},
+    "XRPUSDT": {"name": "XRP", "dec": 4, "fallback": 2.1500},
+    "DOGEUSDT": {"name": "Dogecoin", "dec": 5, "fallback": 0.31200},
+    "ADAUSDT": {"name": "Cardano", "dec": 4, "fallback": 0.8850},
+    "AVAXUSDT": {"name": "Avalanche", "dec": 2, "fallback": 38.50},
 }
 
 
-def calculate_position_size(
-    pair_key: str,
-    capital_usd: float,
-    risk_pct: float,
-    entry_price: float,
-    sl_price: float,
-) -> dict:
-  """Tính số tiền rủi ro ($) và khối lượng (lot chuẩn) theo khoảng cách Entry - SL."""
-  risk_usd = max(0.0, capital_usd * (risk_pct / 100.0))
-  sl_dist = abs(entry_price - sl_price)
-  if sl_dist <= 0 or entry_price <= 0 or risk_usd <= 0:
+# ==========================================
+# 1. DỮ LIỆU NẾN & THỊ TRƯỜNG (CACHE NGẮN CHO CHU KỲ 10S)
+# ==========================================
+def _fallback_klines(symbol: str, interval: str = "15m", limit: int = 120) -> pd.DataFrame:
+    meta = CRYPTO_PAIRS.get(symbol, {"dec": 2, "fallback": 100.0})
+    dec = meta["dec"]
+    base_p = meta["fallback"]
+    scale_map = {"5m": 0.0020, "15m": 0.0035, "1h": 0.0065, "4h": 0.0120, "1d": 0.0220}
+    step = scale_map.get(interval, 0.0035)
+    bucket = int(datetime.now().timestamp() // 10)
+    seed = sum(ord(c) for c in (symbol + interval)) + (bucket % 500)
+    rng = np.random.default_rng(seed)
+    rets = rng.normal(0.0001, step, size=limit)
+    closes = base_p * np.cumprod(1 + rets)
+    opens = np.roll(closes, 1)
+    opens[0] = base_p
+    highs = np.maximum(opens, closes) * (1 + rng.uniform(0.0005, step, size=limit))
+    lows = np.minimum(opens, closes) * (1 - rng.uniform(0.0005, step, size=limit))
+    vols = rng.uniform(250.0, 4000.0, size=limit)
+    freq_map = {"5m": "5min", "15m": "15min", "1h": "h", "4h": "4h", "1d": "D"}
+    times = pd.date_range(end=datetime.now(), periods=limit, freq=freq_map.get(interval, "15min"))
+    return pd.DataFrame({
+        "time": times,
+        "open": np.round(opens, dec),
+        "high": np.round(highs, dec),
+        "low": np.round(lows, dec),
+        "close": np.round(closes, dec),
+        "volume": np.round(vols, 2),
+    })
+
+
+@st.cache_data(ttl=8)
+def fetch_klines_10s(symbol: str, interval: str = "15m", limit: int = 120) -> tuple[pd.DataFrame, bool]:
+    """Lấy dữ liệu nến OHLCV từ Binance public API, kèm dự phòng an toàn."""
+    url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=5)
+        if resp.ok:
+            raw = resp.json()
+            if isinstance(raw, list) and len(raw) >= 20:
+                df = pd.DataFrame({
+                    "time": [datetime.fromtimestamp(int(r[0]) / 1000.0) for r in raw],
+                    "open": [float(r[1]) for r in raw],
+                    "high": [float(r[2]) for r in raw],
+                    "low": [float(r[3]) for r in raw],
+                    "close": [float(r[4]) for r in raw],
+                    "volume": [float(r[5]) for r in raw],
+                })
+                return df, True
+    except Exception:
+        pass
+    return _fallback_klines(symbol, interval=interval, limit=limit), False
+
+
+@st.cache_data(ttl=10)
+def fetch_market_overview_10s(symbols: tuple[str, ...]) -> pd.DataFrame:
+    rows = []
+    try:
+        resp = requests.get("https://api.binance.com/api/v3/ticker/24hr", headers=HEADERS, timeout=6)
+        if resp.ok:
+            data_map = {item["symbol"]: item for item in resp.json()}
+            for sym in symbols:
+                if sym in data_map:
+                    t = data_map[sym]
+                    rows.append({
+                        "Cặp": sym,
+                        "Tài sản": CRYPTO_PAIRS[sym]["name"],
+                        "Giá (USDT)": float(t["lastPrice"]),
+                        "24h (%)": float(t["priceChangePercent"]),
+                        "Cao 24h": float(t["highPrice"]),
+                        "Thấp 24h": float(t["lowPrice"]),
+                        "KL 24h (Triệu $)": float(t["quoteVolume"]) / 1e6,
+                    })
+    except Exception:
+        pass
+
+    if not rows:
+        for sym in symbols:
+            df_fb = _fallback_klines(sym, interval="1d", limit=30)
+            last_p = float(df_fb["close"].iloc[-1])
+            prev_p = float(df_fb["close"].iloc[-2])
+            chg = (last_p - prev_p) / prev_p * 100.0 if prev_p else 0.0
+            rows.append({
+                "Cặp": sym,
+                "Tài sản": CRYPTO_PAIRS[sym]["name"],
+                "Giá (USDT)": last_p,
+                "24h (%)": round(chg, 2),
+                "Cao 24h": float(df_fb["high"].iloc[-1]),
+                "Thấp 24h": float(df_fb["low"].iloc[-1]),
+                "KL 24h (Triệu $)": round(float(np.random.default_rng(sum(ord(c) for c in sym)).uniform(120, 2800)), 1),
+            })
+    return pd.DataFrame(rows)
+
+
+@st.cache_data(ttl=10)
+def fetch_crypto_news_10s(symbol: str) -> list[dict]:
+    coin_kw = symbol.replace("USDT", "").upper()
+    rss_urls = [
+        "https://cointelegraph.com/rss",
+        "https://www.coindesk.com/arc/outboundfeeds/rss/",
+    ]
+    articles: list[dict] = []
+    for url in rss_urls:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=6)
+            if resp.ok and resp.text:
+                root = ET.fromstring(resp.text)
+                for item in root.findall(".//item")[:10]:
+                    title = (item.findtext("title") or "").strip()
+                    pub_date = (item.findtext("pubDate") or "").strip()
+                    link = (item.findtext("link") or "").strip()
+                    if title:
+                        articles.append({
+                            "title": title,
+                            "time": pub_date[:22] if pub_date else "Vừa cập nhật",
+                            "link": link,
+                            "match_coin": coin_kw in title.upper(),
+                        })
+        except Exception:
+            continue
+
+    if articles:
+        articles.sort(key=lambda x: (not x["match_coin"]))
+        return articles[:6]
+
+    now_str = datetime.now().strftime("%H:%M:%S")
+    return [
+        {"title": f"Theo dõi dòng tiền, thanh khoản và biến động phái sinh quanh vùng giá {coin_kw}", "time": now_str, "link": "", "match_coin": True},
+        {"title": "Thị trường tài sản số biến động theo kỳ vọng thanh khoản vĩ mô và khối lượng khớp lệnh", "time": now_str, "link": "", "match_coin": False},
+        {"title": "Ưu tiên kỷ luật quản trị rủi ro, xác định rõ điểm dừng lỗ trước khi mở vị thế", "time": now_str, "link": "", "match_coin": False},
+    ]
+
+
+# ==========================================
+# 2. CHỈ BÁO ĐA KHUNG, DỰ BÁO & GÓC NHÌN ĐẦU TƯ
+# ==========================================
+def compute_tf_metrics(df: pd.DataFrame, dec: int) -> dict:
+    if df is None or len(df) < 16:
+        return {"RSI": 50, "ADX": 20, "ATR": 0.0, "MA": "GIẰNG CO", "VOLUME": "VỪA", "LIQUIDITY": "ỔN ĐỊNH", "BULL_SCORE": 0.5}
+
+    d = df.copy().reset_index(drop=True)
+    close = d["close"].astype(float)
+    high = d["high"].astype(float)
+    low = d["low"].astype(float)
+    vol = d["volume"].astype(float)
+
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = float((100 - (100 / (1 + rs))).iloc[-1])
+
+    tr = pd.concat([(high - low), (high - close.shift(1)).abs(), (low - close.shift(1)).abs()], axis=1).max(axis=1)
+    atr_s = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    atr = float(atr_s.iloc[-1])
+
+    up_m = high.diff()
+    down_m = -low.diff()
+    plus_dm = np.where((up_m > down_m) & (up_m > 0), up_m, 0.0)
+    minus_dm = np.where((down_m > up_m) & (down_m > 0), down_m, 0.0)
+    atr_sm = atr_s.replace(0, np.nan)
+    plus_di = 100 * (pd.Series(plus_dm).ewm(alpha=1 / 14, adjust=False).mean() / atr_sm)
+    minus_di = 100 * (pd.Series(minus_dm).ewm(alpha=1 / 14, adjust=False).mean() / atr_sm)
+    dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(20.0)
+    adx = float(dx.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1])
+
+    ema20 = float(close.ewm(span=min(20, len(d)), adjust=False).mean().iloc[-1])
+    ema50 = float(close.ewm(span=min(50, len(d)), adjust=False).mean().iloc[-1])
+    curr_p = float(close.iloc[-1])
+    if curr_p > ema20 and ema20 >= ema50:
+        ma_str = "TĂNG"
+    elif curr_p < ema20 and ema20 <= ema50:
+        ma_str = "GIẢM"
+    else:
+        ma_str = "GIẰNG CO"
+
+    avg_v = float(vol.tail(20).mean())
+    cur_v = float(vol.iloc[-1])
+    if avg_v > 0 and cur_v >= avg_v * 1.35:
+        vol_str = "MẠNH"
+    elif avg_v > 0 and cur_v <= avg_v * 0.70:
+        vol_str = "YẾU"
+    else:
+        vol_str = "VỪA"
+
+    hi_20 = float(high.iloc[-21:-1].max())
+    lo_20 = float(low.iloc[-21:-1].min())
+    if curr_p > hi_20:
+        liq_str = "BREAK ĐỈNH"
+    elif curr_p < lo_20:
+        liq_str = "PHÁ ĐÁY"
+    else:
+        liq_str = "ỔN ĐỊNH"
+
+    score = 0.5
+    score += 0.18 if ma_str == "TĂNG" else (-0.18 if ma_str == "GIẢM" else 0.0)
+    score += 0.12 if rsi > 55 else (-0.12 if rsi < 45 else 0.0)
+    score += 0.12 if liq_str == "BREAK ĐỈNH" else (-0.12 if liq_str == "PHÁ ĐÁY" else 0.0)
+    p_di = float(plus_di.iloc[-1]) if pd.notna(plus_di.iloc[-1]) else 50.0
+    m_di = float(minus_di.iloc[-1]) if pd.notna(minus_di.iloc[-1]) else 50.0
+    score += 0.08 if p_di > m_di else -0.08
+
     return {
-        "risk_usd": round(risk_usd, 2),
-        "sl_dist": 0.0,
-        "sl_pips": 0.0,
-        "lot_std": 0.0,
-        "lot_cent": 0.0,
+        "RSI": int(round(rsi)),
+        "ADX": int(round(adx)),
+        "ATR": round(atr, dec),
+        "MA": ma_str,
+        "VOLUME": vol_str,
+        "LIQUIDITY": liq_str,
+        "BULL_SCORE": float(np.clip(score, 0.05, 0.95)),
     }
 
-  meta = FOREX_PAIRS[pair_key]
-  pip_size = meta["pip"]
-  sl_pips = sl_dist / pip_size
 
-  if pair_key.startswith("XAUUSD"):
-    # 1 lot vàng = 100 oz -> biến động $1/oz = $100/lot
-    usd_per_lot_for_dist = sl_dist * 100.0
-  elif meta["quote"] == "USD":
-    # 1 lot forex quote USD = 100,000 đơn vị -> 1 pip (0.0001) = $10/lot
-    usd_per_lot_for_dist = sl_pips * 10.0
-  else:
-    # Quy đổi xấp xỉ cho cặp có quote không phải USD (VD: USDJPY, USDCAD)
-    pip_val_in_quote = sl_pips * (1000.0 if meta["quote"] == "JPY" else 10.0)
-    usd_per_lot_for_dist = pip_val_in_quote / entry_price
+def build_investment_view(df: pd.DataFrame, symbol: str, horizon: str) -> dict:
+    dec = CRYPTO_PAIRS[symbol]["dec"]
+    close = df["close"].astype(float)
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
 
-  lot_std = risk_usd / usd_per_lot_for_dist if usd_per_lot_for_dist > 0 else 0.0
-  lot_std_rounded = round(float(np.clip(lot_std, 0.01, 100.0)), 2)
-  # Tài khoản Cent (100 cent = $1) quy ước lot cent tương ứng
-  lot_cent_rounded = round(lot_std_rounded * 100.0, 2)
+    curr_p = float(close.iloc[-1])
+    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
 
-  return {
-      "risk_usd": round(risk_usd, 2),
-      "sl_dist": round(sl_dist, meta["dec"]),
-      "sl_pips": round(sl_pips, 1),
-      "lot_std": lot_std_rounded,
-      "lot_cent": lot_cent_rounded,
-  }
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = float((100 - (100 / (1 + rs))).iloc[-1])
 
+    tr = pd.concat([(high - low), (high - close.shift(1)).abs(), (low - close.shift(1)).abs()], axis=1).max(axis=1)
+    atr = max(float(tr.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]), curr_p * 0.0025)
 
-# ==========================================
-# 1. LẤY DỮ LIỆU OHLCV FOREX & DỰ PHÒNG AN TOÀN
-# ==========================================
-def _generate_forex_fallback(pair_key: str, bars: int = 120, step_scale: float = 0.004) -> pd.DataFrame:
-  meta = FOREX_PAIRS[pair_key]
-  base_map = {
-      "XAUUSD (Vàng / USD)": 2650.0,
-      "EURUSD": 1.0850,
-      "AUDUSD": 0.6580,
-      "GBPUSD": 1.2720,
-      "USDJPY": 152.40,
-      "USDCAD": 1.3920,
-  }
-  seed = sum(ord(c) for c in pair_key) + int(step_scale * 1000)
-  rng = np.random.default_rng(seed)
-  start_p = base_map.get(pair_key, 1.0)
-  rets = rng.normal(0.0001, step_scale, size=bars)
-  closes = start_p * np.cumprod(1 + rets)
-  opens = np.roll(closes, 1)
-  opens[0] = start_p
-  highs = np.maximum(opens, closes) * (1 + rng.uniform(0.0005, step_scale * 1.2, size=bars))
-  lows = np.minimum(opens, closes) * (1 - rng.uniform(0.0005, step_scale * 1.2, size=bars))
-  vols = rng.integers(500, 12000, size=bars)
-  times = pd.date_range(end=datetime.now(), periods=bars, freq="h")
-  dec = meta["dec"]
-  return pd.DataFrame({
-      "time": times,
-      "open": np.round(opens, dec),
-      "high": np.round(highs, dec),
-      "low": np.round(lows, dec),
-      "close": np.round(closes, dec),
-      "volume": vols,
-  })
+    horizon_mult = {"Ngắn hạn (Scalp / Swing vài ngày)": 1.0, "Trung hạn (Vài tuần)": 2.2, "Dài hạn (Tích lũy vị thế)": 4.5}.get(horizon, 1.0)
 
+    score = 0.0
+    score += 35.0 if curr_p > ema20 else -35.0
+    score += 25.0 if ema20 >= ema50 else -25.0
+    score += float(np.clip((rsi - 50.0) * 1.4, -40.0, 40.0))
 
-@st.cache_data(ttl=90)
-def fetch_forex_ohlc(pair_key: str, tf: str = "H1", bars: int = 120) -> pd.DataFrame:
-  meta = FOREX_PAIRS[pair_key]
-  fsym = meta["base"]
-  tsym = meta["quote"]
+    drift = (score / 100.0) * 1.2 * atr * horizon_mult
+    forecast_mid = curr_p + drift
+    forecast_low = max(forecast_mid - 1.2 * atr * horizon_mult, 0.0)
+    forecast_high = forecast_mid + 1.2 * atr * horizon_mult
+    expected_pct = ((forecast_mid - curr_p) / curr_p * 100.0) if curr_p > 0 else 0.0
 
-  tf_config = {
-      "M5": ("histominute", 5, 0.0015),
-      "M15": ("histominute", 15, 0.0022),
-      "M30": ("histominute", 30, 0.0028),
-      "H1": ("histohour", 1, 0.0038),
-      "H4": ("histohour", 4, 0.0065),
-      "D1": ("histoday", 1, 0.0110),
-  }
-  endpoint, agg, fallback_scale = tf_config.get(tf, ("histohour", 1, 0.0038))
-  url = f"https://min-api.cryptocompare.com/data/v2/{endpoint}?fsym={fsym}&tsym={tsym}&limit={bars}&aggregate={agg}"
+    if score >= 35 and rsi < 75:
+        action = "NÊN MUA / ƯU TIÊN TÍCH LŨY MUA"
+        badge_color = "#10B981"
+        advice = (
+            f"Với góc nhìn {horizon.lower()}, cấu trúc giá đang duy trì trên EMA20/EMA50 và động lượng tích cực. "
+            f"Có thể cân nhắc chia vốn mua từng phần tại nhịp điều chỉnh gần vùng hỗ trợ/EMA20, luôn đặt SL rõ ràng."
+        )
+        entry = curr_p
+        sl = max(entry - 1.5 * atr * min(horizon_mult, 2.0), 0.0)
+        tp1 = entry + 2.0 * atr * min(horizon_mult, 2.5)
+        tp2 = entry + 3.5 * atr * min(horizon_mult, 3.0)
+        entry_str = f"MUA / LONG {symbol} quanh {entry:,.{dec}f}"
+        sl_str, tp1_str, tp2_str = f"{sl:,.{dec}f}", f"{tp1:,.{dec}f}", f"{tp2:,.{dec}f}"
+    elif score <= -35 and rsi > 25:
+        action = "KHÔNG NÊN MUA VỘI / THẬN TRỌNG"
+        badge_color = "#EF4444"
+        advice = (
+            f"Với góc nhìn {horizon.lower()}, áp lực suy yếu đang chiếm ưu thế và giá nằm dưới các đường trung bình chủ đạo. "
+            f"Nên hạn chế bắt đáy sớm, chờ tín hiệu tạo đáy xác nhận hoặc tích lũy ổn định trở lại."
+        )
+        entry = curr_p
+        sl = entry + 1.5 * atr * min(horizon_mult, 2.0)
+        entry_str, sl_str, tp1_str, tp2_str = "Đứng ngoài / Chờ xác nhận", "---", "---", "---"
+    else:
+        action = "CHỜ — QUAN SÁT THÊM"
+        badge_color = "#FACC15"
+        advice = (
+            f"Với góc nhìn {horizon.lower()}, thị trường đang giằng co hoặc chưa có xu hướng bứt phá đủ mạnh. "
+            f"Nên giữ tỷ trọng tiền mặt/USDT hợp lý, chỉ giải ngân khi có phá vỡ rõ ràng kèm khối lượng."
+        )
+        entry = curr_p
+        sl = max(curr_p - 1.5 * atr * min(horizon_mult, 2.0), 0.0)
+        entry_str, sl_str, tp1_str, tp2_str = "Quan sát vùng biên...", "---", "---", "---"
 
-  try:
-    resp = requests.get(url, timeout=8)
-    resp.raise_for_status()
-    rows = resp.json().get("Data", {}).get("Data", [])
-    if rows:
-      df = pd.DataFrame({
-          "time": [datetime.fromtimestamp(int(r["time"])) for r in rows],
-          "open": [float(r["open"]) for r in rows],
-          "high": [float(r["high"]) for r in rows],
-          "low": [float(r["low"]) for r in rows],
-          "close": [float(r["close"]) for r in rows],
-          "volume": [float(r.get("volumefrom") or r.get("volumeto") or 100.0) for r in rows],
-      })
-      df = df[df["close"] > 0].reset_index(drop=True)
-      if len(df) >= 20:
-        return df.tail(bars).reset_index(drop=True)
-  except Exception:
-    pass
-
-  return _generate_forex_fallback(pair_key, bars=bars, step_scale=fallback_scale)
-
-
-# ==========================================
-# 2. TÍNH CHỈ BÁO KỸ THUẬT ĐA KHUNG & TRỢ LÝ MARKET
-# ==========================================
-def compute_forex_tf_metrics(df: pd.DataFrame, pair_key: str) -> dict:
-  meta = FOREX_PAIRS[pair_key]
-  dec = meta["dec"]
-  pip = meta["pip"]
-  spread_pips = meta["spread_pips"]
-
-  if df is None or len(df) < 16:
     return {
-        "RSI": 50,
-        "ADX": 20,
-        "ATR": round(pip * 25, dec),
-        "MA": "SIDEWAY",
-        "VOLUME": "VỪA",
-        "LIQUIDITY": "ỔN ĐỊNH",
-        "SPREAD": f"{spread_pips:.1f}",
-        "BULL_SCORE": 0.5,
+        "curr_p": round(curr_p, dec),
+        "forecast_mid": round(forecast_mid, dec),
+        "forecast_low": round(forecast_low, dec),
+        "forecast_high": round(forecast_high, dec),
+        "expected_pct": round(expected_pct, 2),
+        "rsi": round(rsi, 1),
+        "ema20": round(ema20, dec),
+        "ema50": round(ema50, dec),
+        "atr": round(atr, dec),
+        "entry": entry,
+        "sl": sl,
+        "action": action,
+        "badge_color": badge_color,
+        "advice": advice,
+        "entry_str": entry_str,
+        "sl_str": sl_str,
+        "tp1_str": tp1_str,
+        "tp2_str": tp2_str,
+        "dec": dec,
     }
 
-  d = df.copy().reset_index(drop=True)
-  close = d["close"].astype(float)
-  high = d["high"].astype(float)
-  low = d["low"].astype(float)
-  vol = d["volume"].astype(float)
 
-  delta = close.diff()
-  gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-  loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
-  rs = gain / loss.replace(0, np.nan)
-  rsi_s = 100 - (100 / (1 + rs))
-  rsi = float(rsi_s.iloc[-1]) if pd.notna(rsi_s.iloc[-1]) else 50.0
+def render_crypto_chart(df: pd.DataFrame, symbol: str, interval: str, info: dict, show_ema: bool, show_bb: bool):
+    dec = info["dec"]
+    d = df.copy().sort_values("time").reset_index(drop=True)
+    d["EMA20"] = d["close"].ewm(span=20, adjust=False).mean()
+    d["EMA50"] = d["close"].ewm(span=50, adjust=False).mean()
+    d["SMA20"] = d["close"].rolling(20).mean()
+    d["STD20"] = d["close"].rolling(20).std()
+    d["BB_UP"] = d["SMA20"] + 2.0 * d["STD20"]
+    d["BB_LO"] = d["SMA20"] - 2.0 * d["STD20"]
 
-  tr = pd.concat(
-      [(high - low), (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
-      axis=1,
-  ).max(axis=1)
-  atr_s = tr.ewm(alpha=1 / 14, adjust=False).mean()
-  atr = float(atr_s.iloc[-1]) if pd.notna(atr_s.iloc[-1]) else pip * 20
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.035, row_heights=[0.75, 0.25])
+    fig.add_trace(
+        go.Candlestick(
+            x=d["time"], open=d["open"], high=d["high"], low=d["low"], close=d["close"],
+            name="Giá",
+            increasing=dict(line=dict(color="#10B981", width=1.25), fillcolor="#10B981"),
+            decreasing=dict(line=dict(color="#EF4444", width=1.25), fillcolor="#EF4444"),
+        ),
+        row=1, col=1,
+    )
+    if show_ema:
+        fig.add_trace(go.Scatter(x=d["time"], y=d["EMA20"], mode="lines", name="EMA 20", line=dict(color="#38BDF8", width=1.65)), row=1, col=1)
+        fig.add_trace(go.Scatter(x=d["time"], y=d["EMA50"], mode="lines", name="EMA 50", line=dict(color="#F59E0B", width=1.65)), row=1, col=1)
+    if show_bb and len(d) >= 20:
+        fig.add_trace(go.Scatter(x=d["time"], y=d["BB_UP"], mode="lines", name="BB Upper", line=dict(color="rgba(168, 85, 247, 0.7)", width=1.1, dash="dash")), row=1, col=1)
+        fig.add_trace(go.Scatter(x=d["time"], y=d["BB_LO"], mode="lines", name="BB Lower", line=dict(color="rgba(168, 85, 247, 0.7)", width=1.1, dash="dash"), fill="tonexty", fillcolor="rgba(168, 85, 247, 0.06)"), row=1, col=1)
 
-  up_m = high.diff()
-  down_m = -low.diff()
-  plus_dm = np.where((up_m > down_m) & (up_m > 0), up_m, 0.0)
-  minus_dm = np.where((down_m > up_m) & (down_m > 0), down_m, 0.0)
-  atr_sm = atr_s.replace(0, np.nan)
-  plus_di = 100 * (pd.Series(plus_dm).ewm(alpha=1 / 14, adjust=False).mean() / atr_sm)
-  minus_di = 100 * (pd.Series(minus_dm).ewm(alpha=1 / 14, adjust=False).mean() / atr_sm)
-  dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(20.0)
-  adx_s = dx.ewm(alpha=1 / 14, adjust=False).mean()
-  adx = float(adx_s.iloc[-1]) if pd.notna(adx_s.iloc[-1]) else 20.0
+    fig.add_hline(y=info["forecast_mid"], line_dash="dash", line_width=1.25, line_color="#A855F7", annotation_text=f" Dự báo: {info['forecast_mid']:,.{dec}f} ", annotation_position="right", row=1, col=1)
+    fig.add_hline(y=info["curr_p"], line_dash="dot", line_width=1.2, line_color="#38BDF8", annotation_text=f" Hiện tại: {info['curr_p']:,.{dec}f} ", annotation_position="right", row=1, col=1)
 
-  ema20 = float(close.ewm(span=min(20, len(d)), adjust=False).mean().iloc[-1])
-  ema50 = float(close.ewm(span=min(50, len(d)), adjust=False).mean().iloc[-1])
-  curr_p = float(close.iloc[-1])
-  if curr_p > ema20 and ema20 >= ema50:
-    ma_str = "TĂNG"
-  elif curr_p < ema20 and ema20 <= ema50:
-    ma_str = "GIẢM"
-  else:
-    ma_str = "GIẰNG CO"
+    vol_colors = ["rgba(16, 185, 129, 0.55)" if c >= o else "rgba(239, 68, 68, 0.55)" for c, o in zip(d["close"], d["open"])]
+    fig.add_trace(go.Bar(x=d["time"], y=d["volume"], name="Volume", marker_color=vol_colors), row=2, col=1)
 
-  avg_v = float(vol.tail(20).mean())
-  cur_v = float(vol.iloc[-1])
-  if avg_v > 0 and cur_v >= avg_v * 1.35:
-    vol_str = "MẠNH"
-  elif avg_v > 0 and cur_v <= avg_v * 0.75:
-    vol_str = "YẾU"
-  else:
-    vol_str = "VỪA"
-
-  hi_20 = float(high.iloc[-21:-1].max())
-  lo_20 = float(low.iloc[-21:-1].min())
-  if curr_p > hi_20:
-    liq_str = "BREAK ĐỈNH"
-  elif curr_p < lo_20:
-    liq_str = "PHÁ ĐÁY"
-  else:
-    liq_str = "ỔN ĐỊNH"
-
-  score = 0.5
-  score += 0.18 if ma_str == "TĂNG" else (-0.18 if ma_str == "GIẢM" else 0.0)
-  score += 0.12 if rsi > 55 else (-0.12 if rsi < 45 else 0.0)
-  score += 0.12 if liq_str == "BREAK ĐỈNH" else (-0.12 if liq_str == "PHÁ ĐÁY" else 0.0)
-  p_di = float(plus_di.iloc[-1]) if pd.notna(plus_di.iloc[-1]) else 50.0
-  m_di = float(minus_di.iloc[-1]) if pd.notna(minus_di.iloc[-1]) else 50.0
-  score += 0.08 if p_di > m_di else -0.08
-  score = float(np.clip(score, 0.05, 0.95))
-
-  return {
-      "RSI": int(round(rsi)),
-      "ADX": int(round(adx)),
-      "ATR": round(atr, dec),
-      "MA": ma_str,
-      "VOLUME": vol_str,
-      "LIQUIDITY": liq_str,
-      "SPREAD": f"{spread_pips:.1f}",
-      "BULL_SCORE": score,
-  }
-
-
-def render_forex_assistant_board(pair_key: str, capital_usd: float, risk_pct: float):
-  meta = FOREX_PAIRS[pair_key]
-  dec = meta["dec"]
-  tfs = ["M5", "M15", "M30", "H1", "H4", "D1"]
-  weights = {"M5": 0.10, "M15": 0.15, "M30": 0.15, "H1": 0.25, "H4": 0.20, "D1": 0.15}
-
-  tf_dfs = {tf: fetch_forex_ohlc(pair_key, tf=tf, bars=100) for tf in tfs}
-  metrics = {tf: compute_forex_tf_metrics(tf_dfs[tf], pair_key) for tf in tfs}
-
-  curr_p = float(tf_dfs["H1"]["close"].iloc[-1]) if not tf_dfs["H1"].empty else 0.0
-  bull_pct = round(sum(metrics[tf]["BULL_SCORE"] * weights[tf] for tf in tfs) * 100, 1)
-  bear_pct = round(100.0 - bull_pct, 1)
-
-  h1_adx = metrics["H1"]["ADX"]
-  h1_atr = metrics["H1"]["ATR"]
-
-  has_setup = False
-  entry = curr_p
-  sl = curr_p
-
-  if bull_pct >= 60 and h1_adx >= 22:
-    has_setup = True
-    state = "XU HƯỚNG TĂNG (PHE MUA ƯU THẾ)"
-    adv1 = "Đa khung ưu tiên phe Mua, cấu trúc động lượng hỗ trợ kịch bản tăng."
-    adv2 = "Khuyến nghị: Canh nhịp hồi về hỗ trợ / EMA20 khung M15-H1 để vào BUY."
-    entry = round(curr_p, dec)
-    sl = round(entry - 1.5 * h1_atr, dec)
-    tp1 = round(entry + 2.0 * h1_atr, dec)
-    tp2 = round(entry + 3.5 * h1_atr, dec)
-    entry_str = f"BUY {pair_key.split()[0]} @ {entry:,.{dec}f}"
-    sl_str, tp1_str, tp2_str = f"{sl:,.{dec}f}", f"{tp1:,.{dec}f}", f"{tp2:,.{dec}f}"
-  elif bear_pct >= 60 and h1_adx >= 22:
-    has_setup = True
-    state = "XU HƯỚNG GIẢM (PHE BÁN ƯU THẾ)"
-    adv1 = "Áp lực bán chiếm ưu thế trên các khung thời gian chủ đạo."
-    adv2 = "Khuyến nghị: Canh nhịp hồi lên vùng kháng cự / EMA20 để vào SELL."
-    entry = round(curr_p, dec)
-    sl = round(entry + 1.5 * h1_atr, dec)
-    tp1 = round(entry - 2.0 * h1_atr, dec)
-    tp2 = round(entry - 3.5 * h1_atr, dec)
-    entry_str = f"SELL {pair_key.split()[0]} @ {entry:,.{dec}f}"
-    sl_str, tp1_str, tp2_str = f"{sl:,.{dec}f}", f"{tp1:,.{dec}f}", f"{tp2:,.{dec}f}"
-  else:
-    state = "TRANH CHẤP / SIDEWAY"
-    adv1 = "Thị trường mất xu hướng rõ ràng, Phe Mua/Bán đang giằng co."
-    adv2 = "Khuyến nghị: Đứng ngoài quan sát cấu trúc mới hoặc giao dịch Scalping tại biên Range."
-    entry_str, sl_str, tp1_str, tp2_str = "Đang quét...", "---", "---", "---"
-
-  row_specs = [
-      ("• 1. RSI", "RSI"),
-      ("• 2. ADX", "ADX"),
-      ("• 3. ATR", "ATR"),
-      ("• 4. MA", "MA"),
-      ("• 5. VOLUME", "VOLUME"),
-      ("• 6. LIQUIDITY", "LIQUIDITY"),
-      ("• 7. SPREAD (pips)", "SPREAD"),
-  ]
-  rows_html = ""
-  for label, key in row_specs:
-    tds = ""
-    for tf in tfs:
-      val = metrics[tf][key]
-      color = "#E5E7EB"
-      if key == "RSI":
-        color = "#00C853" if val >= 55 else ("#FF3B30" if val <= 40 else "#E5E7EB")
-      elif key == "ADX":
-        color = "#00C853" if val >= 25 else "#9CA3AF"
-      elif key in ("MA", "LIQUIDITY"):
-        color = "#00C853" if val in ("TĂNG", "BREAK ĐỈNH") else ("#FF3B30" if val in ("GIẢM", "PHÁ ĐÁY") else "#E5E7EB")
-      elif key == "VOLUME":
-        color = "#00C853" if val == "MẠNH" else ("#FACC15" if val == "YẾU" else "#E5E7EB")
-      elif key == "SPREAD":
-        color = "#FF3B30"
-      tds += f"<td style='padding:5px 10px; color:{color}; font-weight:600;'>{val}</td>"
-    rows_html += f"<tr><td style='padding:5px 10px; color:#D1D5DB;'>{label}</td>{tds}</tr>"
-
-  ths = "".join(f"<th style='padding:6px 10px; color:#F59E0B; text-align:left;'>{tf}</th>" for tf in tfs)
-
-  st.markdown(
-      f"""
-      <div class="assistant-box">
-        <div class="assistant-title">TRỢ LÝ MARKET - {pair_key.split()[0]} - {datetime.now().strftime('%d.%m.%Y')}</div>
-        <table style="width:100%; border-collapse:collapse; margin-bottom:14px;">
-          <thead><tr><th style="text-align:left; padding:6px 10px;">CHỈ SỐ</th>{ths}</tr></thead>
-          <tbody>{rows_html}</tbody>
-        </table>
-        <div style="border-top:1px solid #1F2937; padding-top:10px; line-height:1.7;">
-          <div style="color:#FACC15; font-weight:700;">🔥 TỈ LỆ : PHE MUA {bull_pct}% &nbsp;|&nbsp; PHE BÁN {bear_pct}%</div>
-          <div style="color:#FACC15; font-weight:700;">⚖️ TRẠNG THÁI: {state}</div>
-          <div style="color:#D1D5DB; font-size:13px; margin-top:4px;">• {adv1}</div>
-          <div style="color:#D1D5DB; font-size:13px;">• {adv2}</div>
-          <div style="color:#D1D5DB; font-size:13px;">• Chỉ giao dịch Scalping tại biên của vùng Range.</div>
-          <div style="margin-top:10px; font-weight:700; color:#F9FAFB;">ENTRY: {entry_str}</div>
-          <div style="color:#FF3B30; font-weight:700;">SL: {sl_str}</div>
-          <div style="color:#00C853; font-weight:700;">TP1: {tp1_str}</div>
-          <div style="color:#FACC15; font-weight:700;">TP2: {tp2_str}</div>
-        </div>
-      </div>
-      """,
-      unsafe_allow_html=True,
-  )
-
-  # Khối tính khối lượng theo vốn nhập vào
-  sl_ref = sl if has_setup else round(curr_p - 1.5 * h1_atr, dec)
-  lot_info = calculate_position_size(pair_key, capital_usd, risk_pct, curr_p, sl_ref)
-
-  st.markdown(
-      f"""
-      <div class="lot-box">
-        <div style="font-weight:700; color:#38BDF8; margin-bottom:6px;">
-          💼 TÍNH KHỐI LƯỢNG THEO VỐN (${capital_usd:,.2f} | Rủi ro {risk_pct:.1f}% = ${lot_info['risk_usd']:,.2f})
-        </div>
-        <div>
-          • Khoảng cách SL tham chiếu: <b>{lot_info['sl_dist']:.{dec}f}</b> ({lot_info['sl_pips']:.1f} pips)<br>
-          • Khối lượng đề xuất (Tài khoản USD chuẩn): <b style="color:#00C853; font-size:16px;">{lot_info['lot_std']:.2f} Lot</b><br>
-          • Quy đổi tương đương (Tài khoản Cent): <b style="color:#FACC15;">{lot_info['lot_cent']:.2f} Cent Lot</b>
-        </div>
-      </div>
-      """,
-      unsafe_allow_html=True,
-  )
+    fig.update_layout(
+        title=dict(text=f"<b>{symbol}</b> ({CRYPTO_PAIRS[symbol]['name']}) • Khung {interval}", font=dict(size=15, color="#F9FAFB"), x=0.01),
+        template="plotly_dark", paper_bgcolor="#0E1117", plot_bgcolor="#0E1117",
+        height=430, margin=dict(l=12, r=88, t=42, b=15), hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0),
+        xaxis_rangeslider_visible=False, xaxis2_rangeslider_visible=False,
+    )
+    fig.update_yaxes(side="right", row=1, col=1)
+    fig.update_yaxes(side="right", row=2, col=1)
+    st.plotly_chart(fig, use_container_width=True)
 
 
 # ==========================================
-# 3. BIỂU ĐỒ NẾN PLOTLY FOREX
-# ==========================================
-def render_forex_chart(df: pd.DataFrame, pair_key: str, tf: str, show_ema: bool = True):
-  if df is None or df.empty:
-    st.info("Chưa có dữ liệu biểu đồ.")
-    return
-
-  dec = FOREX_PAIRS[pair_key]["dec"]
-  d = df.copy().sort_values("time").reset_index(drop=True)
-  d["EMA20"] = d["close"].ewm(span=20, adjust=False).mean()
-  d["EMA50"] = d["close"].ewm(span=50, adjust=False).mean()
-
-  vol_colors = [
-      "rgba(0, 200, 83, 0.55)" if c >= o else "rgba(255, 59, 48, 0.55)"
-      for c, o in zip(d["close"], d["open"])
-  ]
-
-  fig = make_subplots(
-      rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04, row_heights=[0.74, 0.26]
-  )
-  fig.add_trace(
-      go.Candlestick(
-          x=d["time"], open=d["open"], high=d["high"], low=d["low"], close=d["close"],
-          name="Giá",
-          increasing=dict(line=dict(color="#00C853", width=1.2), fillcolor="#00C853"),
-          decreasing=dict(line=dict(color="#FF3B30", width=1.2), fillcolor="#FF3B30"),
-      ),
-      row=1, col=1,
-  )
-  if show_ema and len(d) >= 5:
-    fig.add_trace(go.Scatter(x=d["time"], y=d["EMA20"], mode="lines", name="EMA 20", line=dict(color="#38BDF8", width=1.6)), row=1, col=1)
-    fig.add_trace(go.Scatter(x=d["time"], y=d["EMA50"], mode="lines", name="EMA 50", line=dict(color="#F59E0B", width=1.6)), row=1, col=1)
-  fig.add_trace(go.Bar(x=d["time"], y=d["volume"], name="Tick Volume", marker_color=vol_colors), row=2, col=1)
-
-  last_c = float(d["close"].iloc[-1])
-  prev_c = float(d["close"].iloc[-2]) if len(d) >= 2 else last_c
-  l_col = "#00C853" if last_c >= prev_c else "#FF3B30"
-  fig.add_hline(
-      y=last_c, line_dash="dot", line_width=1.2, line_color=l_col,
-      annotation_text=f" {last_c:,.{dec}f} ", annotation_position="right",
-      annotation_font=dict(color="#FFFFFF", size=11), annotation_bgcolor=l_col,
-      row=1, col=1,
-  )
-
-  fig.update_layout(
-      title=dict(text=f"<b>{pair_key}</b> • Khung {tf}", font=dict(size=15, color="#F3F4F6"), x=0.01),
-      template="plotly_dark", paper_bgcolor="#0E1117", plot_bgcolor="#0E1117",
-      height=430, margin=dict(l=12, r=68, t=42, b=15), hovermode="x unified",
-      legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0),
-      xaxis_rangeslider_visible=False, xaxis2_rangeslider_visible=False,
-  )
-  for r in [1, 2]:
-    fig.update_xaxes(showgrid=True, gridcolor="rgba(255,255,255,0.06)", row=r, col=1)
-  fig.update_yaxes(side="right", showgrid=True, gridcolor="rgba(255,255,255,0.06)", row=1, col=1)
-  fig.update_yaxes(side="right", showgrid=True, gridcolor="rgba(255,255,255,0.04)", row=2, col=1)
-  st.plotly_chart(fig, use_container_width=True)
-
-
-# ==========================================
-# SIDEBAR & GIAO DIỆN CHÍNH
+# 3. SIDEBAR ĐIỀU KHIỂN & QUẢN TRỊ VỐN
 # ==========================================
 with st.sidebar:
-  st.title("💱 Forex Terminal")
-  st.caption(f"Cập nhật: {datetime.now().strftime('%H:%M:%S - %d/%m/%Y')}")
-  if st.button("🔄 Quét lại dữ liệu Forex", use_container_width=True):
-    st.cache_data.clear()
-    st.rerun()
+    st.title("🪙 Crypto Terminal")
+    selected_pair = st.selectbox("1️⃣ Chọn cặp Crypto (USDT):", options=list(CRYPTO_PAIRS.keys()), index=0)
+    selected_tf = st.selectbox("2️⃣ Khung thời gian biểu đồ:", options=["5m", "15m", "1h", "4h", "1d"], index=1)
+    horizon = st.selectbox(
+        "3️⃣ Tầm nhìn đầu tư:",
+        options=["Ngắn hạn (Scalp / Swing vài ngày)", "Trung hạn (Vài tuần)", "Dài hạn (Tích lũy vị thế)"],
+        index=0,
+    )
+    show_ema = st.checkbox("Hiển thị EMA 20 & EMA 50", value=True)
+    show_bb = st.checkbox("Hiển thị Bollinger Bands (20, 2)", value=False)
+    auto_10s = st.toggle("Tự động cập nhật mỗi 10 giây", value=True)
 
-  st.divider()
-  selected_pair = st.selectbox("Chọn cặp tiền / Vàng:", options=list(FOREX_PAIRS.keys()), index=0)
-  chart_tf = st.selectbox("Khung thời gian biểu đồ:", options=["M5", "M15", "M30", "H1", "H4", "D1"], index=3)
-  show_ema = st.checkbox("Hiển thị EMA 20 & EMA 50", value=True)
+    if st.button("🔄 Cập nhật ngay", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
 
-  st.divider()
-  st.markdown("#### 💼 Quản Trị Vốn & Khối Lượng")
-  capital_usd = st.number_input(
-      "Vốn tài khoản (USD):",
-      min_value=1.0,
-      max_value=10_000_000.0,
-      value=1000.0,
-      step=50.0,
-  )
-  risk_pct = st.slider(
-      "Rủi ro mỗi lệnh (% vốn):",
-      min_value=0.1,
-      max_value=10.0,
-      value=1.0,
-      step=0.1,
-  )
+    st.divider()
+    st.markdown("#### 💼 Quản trị vốn & Khối lượng")
+    capital = st.number_input("Vốn tài khoản (USDT):", min_value=10.0, max_value=10_000_000.0, value=1000.0, step=100.0)
+    risk_pct = st.slider("Rủi ro mỗi lệnh (% vốn):", min_value=0.2, max_value=10.0, value=1.5, step=0.1)
+    leverage = st.slider("Đòn bẩy Futures (x):", min_value=1, max_value=50, value=10, step=1)
 
-st.title("💱 Web App Phân Tích Forex & Trợ Lý Market Đa Khung Thời Gian")
+st.title("🪙 Crypto Terminal — Theo Dõi Liên Tục, Ý Kiến Đầu Tư & Quản Trị Vốn")
+st.caption("Tự động cập nhật mỗi 10 giây • Dữ liệu tham khảo từ Binance Public API & nguồn tin RSS công khai")
 
-df_chart = fetch_forex_ohlc(selected_pair, tf=chart_tf, bars=120)
-dec_p = FOREX_PAIRS[selected_pair]["dec"]
+interval_sec = 10 if auto_10s else None
 
-if not df_chart.empty:
-  cur_val = float(df_chart["close"].iloc[-1])
-  prev_val = float(df_chart["close"].iloc[-2]) if len(df_chart) >= 2 else cur_val
-  chg_val = cur_val - prev_val
-  chg_pct = (chg_val / prev_val * 100.0) if prev_val else 0.0
 
-  m1, m2, m3, m4 = st.columns(4)
-  m1.metric("Cặp giao dịch", selected_pair)
-  m2.metric("Giá hiện tại", f"{cur_val:,.{dec_p}f}", delta=f"{chg_val:+.{dec_p}f} ({chg_pct:+.2f}%)")
-  m3.metric("Vốn / Rủi ro lệnh", f"${capital_usd:,.0f}", delta=f"{risk_pct:.1f}% (${capital_usd*risk_pct/100:,.2f})")
-  m4.metric("Spread tham chiếu", f"{FOREX_PAIRS[selected_pair]['spread_pips']:.1f} pips")
+@st.fragment(run_every=interval_sec)
+def live_crypto_workspace(symbol: str, tf: str, inv_horizon: str, cap_usdt: float, r_pct: float, lev: int):
+    df, is_live = fetch_klines_10s(symbol, interval=tf, limit=120)
+    info = build_investment_view(df, symbol, inv_horizon)
+    news_list = fetch_crypto_news_10s(symbol)
+    dec = info["dec"]
+    tick_now = datetime.now().strftime("%H:%M:%S - %d/%m/%Y")
 
-render_forex_chart(df_chart, selected_pair, chart_tf, show_ema=show_ema)
-st.markdown("---")
-render_forex_assistant_board(selected_pair, capital_usd=capital_usd, risk_pct=risk_pct)
+    # Banner ý kiến đầu tư & trạng thái mua/chờ/thận trọng
+    st.markdown(
+        f"""
+        <div class="signal-banner" style="border-left: 5px solid {info['badge_color']};">
+            <div style="font-size: 18px; font-weight: 700; color: {info['badge_color']};">
+                GÓC NHÌN ĐẦU TƯ: {info['action']}
+            </div>
+            <div style="color: #E5E7EB; margin-top: 6px; line-height: 1.6;">{info['advice']}</div>
+            <div style="color: #9CA3AF; font-size: 12px; margin-top: 8px;">
+                Cập nhật lúc: <b>{tick_now}</b> • Nguồn giá: <b>{'Binance Live' if is_live else 'Dự phòng mô phỏng'}</b>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Giá hiện tại", f"{info['curr_p']:,.{dec}f} USDT")
+    m2.metric("Dự báo trung tâm", f"{info['forecast_mid']:,.{dec}f} USDT", delta=f"{info['expected_pct']:+.2f}%")
+    m3.metric("Biên dự báo (ATR)", f"{info['forecast_low']:,.{dec}f} – {info['forecast_high']:,.{dec}f}")
+    m4.metric("RSI (14) / EMA20", f"{info['rsi']} / {info['ema20']:,.{dec}f}")
+
+    col_chart, col_news = st.columns([1.45, 1.0])
+    with col_chart:
+        render_crypto_chart(df, symbol, tf, info, show_ema=show_ema, show_bb=show_bb)
+    with col_news:
+        st.subheader("📰 Tin Tức Thị Trường (Tự quét 10s)")
+        for item in news_list:
+            tag = f" • #{symbol.replace('USDT', '')}" if item.get("match_coin") else ""
+            link_html = f' — <a href="{item["link"]}" target="_blank" style="color:#38BDF8;">Xem</a>' if item.get("link") else ""
+            st.markdown(
+                f"""
+                <div class="news-item">
+                    <div style="font-weight: 600; color: #F3F4F6; font-size: 14px;">{item['title']}</div>
+                    <div style="color: #9CA3AF; font-size: 12px; margin-top: 4px;">{item['time']}{tag}{link_html}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    # Bảng chỉ báo đa khung thời gian & vùng giá tham chiếu
+    tfs = ["5m", "15m", "1h", "4h", "1d"]
+    weights = {"5m": 0.10, "15m": 0.18, "1h": 0.28, "4h": 0.24, "1d": 0.20}
+    tf_dfs = {t: fetch_klines_10s(symbol, interval=t, limit=100)[0] for t in tfs}
+    tf_metrics = {t: compute_tf_metrics(tf_dfs[t], dec) for t in tfs}
+    bull_pct = round(sum(tf_metrics[t]["BULL_SCORE"] * weights[t] for t in tfs) * 100, 1)
+    bear_pct = round(100.0 - bull_pct, 1)
+
+    row_specs = [
+        ("• 1. RSI (14)", "RSI"),
+        ("• 2. ADX (14)", "ADX"),
+        ("• 3. ATR (14)", "ATR"),
+        ("• 4. MA Trend", "MA"),
+        ("• 5. VOLUME", "VOLUME"),
+        ("• 6. LIQUIDITY", "LIQUIDITY"),
+    ]
+    rows_html = ""
+    for label, key in row_specs:
+        tds = ""
+        for t in tfs:
+            val = tf_metrics[t][key]
+            color = "#E5E7EB"
+            if key == "RSI":
+                color = "#10B981" if val >= 55 else ("#EF4444" if val <= 40 else "#E5E7EB")
+            elif key == "ADX":
+                color = "#10B981" if val >= 25 else "#9CA3AF"
+            elif key in ("MA", "LIQUIDITY"):
+                color = "#10B981" if val in ("TĂNG", "BREAK ĐỈNH") else ("#EF4444" if val in ("GIẢM", "PHÁ ĐÁY") else "#E5E7EB")
+            elif key == "VOLUME":
+                color = "#10B981" if val == "MẠNH" else ("#FACC15" if val == "YẾU" else "#E5E7EB")
+            tds += f"<td style='padding:6px 10px; color:{color}; font-weight:600;'>{val}</td>"
+        rows_html += f"<tr><td style='padding:6px 10px; color:#D1D5DB;'>{label}</td>{tds}</tr>"
+    ths = "".join(f"<th style='padding:6px 10px; color:#F59E0B; text-align:left;'>{t.upper()}</th>" for t in tfs)
+
+    st.markdown(
+        f"""
+        <div class="assistant-box">
+          <div class="assistant-title">TRỢ LÝ PHÂN TÍCH ĐA KHUNG — {symbol}</div>
+          <table style="width:100%; border-collapse:collapse; margin-bottom:14px;">
+            <thead><tr><th style="text-align:left; padding:6px 10px;">CHỈ SỐ</th>{ths}</tr></thead>
+            <tbody>{rows_html}</tbody>
+          </table>
+          <div style="border-top:1px solid #1F2937; padding-top:10px; line-height:1.7;">
+            <div style="color:#FACC15; font-weight:700;">🔥 TỶ LỆ ĐỘNG LƯỢNG: PHE MUA {bull_pct}% &nbsp;|&nbsp; PHE BÁN {bear_pct}%</div>
+            <div style="margin-top:8px; font-weight:700; color:#F9FAFB;">VÙNG THAM CHIẾU: {info['entry_str']}</div>
+            <div style="color:#EF4444; font-weight:700;">SL THAM CHIẾU: {info['sl_str']}</div>
+            <div style="color:#10B981; font-weight:700;">TP1 THAM CHIẾU: {info['tp1_str']}</div>
+            <div style="color:#FACC15; font-weight:700;">TP2 THAM CHIẾU: {info['tp2_str']}</div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Khối tính khối lượng vị thế theo vốn nhập vào
+    risk_usd = cap_usdt * (r_pct / 100.0)
+    sl_dist = abs(info["entry"] - info["sl"])
+    sl_pct = (sl_dist / info["entry"] * 100.0) if info["entry"] > 0 else 0.0
+    qty = (risk_usd / sl_dist) if sl_dist > 0 else 0.0
+    notional = qty * info["entry"]
+    margin_req = notional / max(lev, 1)
+
+    st.markdown(
+        f"""
+        <div class="risk-card">
+          <div style="font-weight:700; color:#38BDF8; font-size:15px; margin-bottom:6px;">
+            💼 TÍNH KHỐI LƯỢNG VỊ THẾ (Vốn: ${cap_usdt:,.2f} | Rủi ro: {r_pct:.1f}% = ${risk_usd:,.2f} | Đòn bẩy: {lev}x)
+          </div>
+          <div>
+            • Khoảng cách SL tham chiếu: <b>{sl_dist:,.{dec}f} USDT</b> ({sl_pct:.2f}%)<br>
+            • Khối lượng đề xuất: <b style="color:#10B981; font-size:16px;">{qty:,.4f} {symbol.replace('USDT', '')}</b><br>
+            • Tổng giá trị vị thế (Notional): <b>${notional:,.2f} USDT</b> &nbsp;|&nbsp; Ký quỹ ước tính (Margin): <b style="color:#FACC15;">${margin_req:,.2f} USDT</b>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Bảng tổng quan thị trường 24h
+    st.markdown("---")
+    st.subheader("🌐 Tổng Quan Thị Trường Crypto (24h)")
+    df_ov = fetch_market_overview_10s(tuple(CRYPTO_PAIRS.keys()))
+    st.dataframe(
+        df_ov.style.format({
+            "Giá (USDT)": "{:,.4f}",
+            "24h (%)": "{:+.2f}%",
+            "Cao 24h": "{:,.4f}",
+            "Thấp 24h": "{:,.4f}",
+            "KL 24h (Triệu $)": "{:,.1f}",
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
+live_crypto_workspace(selected_pair, selected_tf, horizon, capital, risk_pct, leverage)
