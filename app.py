@@ -61,15 +61,18 @@ st.markdown(
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
+# Top 10 đồng coin vốn hóa lớn biến động (loại trừ stablecoin neo giá USD)
 CRYPTO_PAIRS = {
-    "BTCUSDT": {"name": "Bitcoin", "dec": 2, "fallback": 92500.0},
-    "ETHUSDT": {"name": "Ethereum", "dec": 2, "fallback": 3180.0},
-    "SOLUSDT": {"name": "Solana", "dec": 2, "fallback": 195.0},
-    "BNBUSDT": {"name": "BNB", "dec": 2, "fallback": 640.0},
-    "XRPUSDT": {"name": "XRP", "dec": 4, "fallback": 2.1500},
-    "DOGEUSDT": {"name": "Dogecoin", "dec": 5, "fallback": 0.31200},
-    "ADAUSDT": {"name": "Cardano", "dec": 4, "fallback": 0.8850},
-    "AVAXUSDT": {"name": "Avalanche", "dec": 2, "fallback": 38.50},
+    "BTCUSDT": {"name": "Bitcoin", "mcap": "$990.4B", "dec": 2, "fallback": 49254.0},
+    "ETHUSDT": {"name": "Ethereum", "mcap": "$190.8B", "dec": 2, "fallback": 1560.0},
+    "BNBUSDT": {"name": "BNB", "mcap": "$60.9B", "dec": 2, "fallback": 463.0},
+    "XRPUSDT": {"name": "XRP", "mcap": "$51.7B", "dec": 4, "fallback": 0.8110},
+    "SOLUSDT": {"name": "Solana", "mcap": "$36.6B", "dec": 2, "fallback": 61.28},
+    "TRXUSDT": {"name": "TRON", "mcap": "$27.2B", "dec": 5, "fallback": 0.28600},
+    "HYPEUSDT": {"name": "Hyperliquid", "mcap": "$17.5B", "dec": 2, "fallback": 70.21},
+    "ZECUSDT": {"name": "Zcash", "mcap": "$13.7B", "dec": 2, "fallback": 806.0},
+    "LEOUSDT": {"name": "UNUS SED LEO", "mcap": "$8.2B", "dec": 2, "fallback": 8.89},
+    "DOGEUSDT": {"name": "Dogecoin", "mcap": "$7.9B", "dec": 5, "fallback": 0.05000},
 }
 
 
@@ -245,7 +248,8 @@ def analyze_symbol(
     max_lev: int,
     min_adx: int,
 ) -> dict:
-    dec = CRYPTO_PAIRS[symbol]["dec"]
+    meta = CRYPTO_PAIRS[symbol]
+    dec = meta["dec"]
     df, is_live = fetch_klines_10s(symbol, interval=tf, limit=100)
     close = df["close"].astype(float)
     high = df["high"].astype(float)
@@ -292,6 +296,15 @@ def analyze_symbol(
     sl_dist = 1.5 * atr * min(h_mult, 1.8)
     sl_pct = (sl_dist / curr_p * 100.0) if curr_p > 0 else 0.0
 
+    # Giá mua & giá bán tham chiếu theo động lượng và biên ATR
+    buy_price = max(min(curr_p, ema20) - 0.35 * atr, 0.0) if mom_score >= 0 else max(curr_p - 0.85 * atr, 0.0)
+    sell_price = max(forecast_high, curr_p + 0.85 * atr) if mom_score >= 0 else max(curr_p + 0.35 * atr, 0.0)
+
+    # Tỷ trọng mua / bán (%) của từng đồng coin (tổng luôn 100%)
+    buy_ratio = float(np.clip(50.0 + 0.40 * mom_score, 15.0, 85.0))
+    sell_ratio = round(100.0 - buy_ratio, 1)
+    buy_ratio = round(buy_ratio, 1)
+
     if mom_score >= 35 and rsi < 75:
         action = "NÊN MUA"
         color = "#10B981"
@@ -314,7 +327,6 @@ def analyze_symbol(
         tp2_price = curr_p + 2.5 * atr
         advice = "Động lượng giằng co chưa đủ mạnh. Nên quan sát thêm và chờ phá vỡ rõ ràng."
 
-    # Bộ lọc ngưỡng rủi ro cá nhân
     risk_reasons = []
     if use_risk_filter:
         if sl_pct > max_sl_pct:
@@ -336,11 +348,16 @@ def analyze_symbol(
 
     return {
         "symbol": symbol,
-        "name": CRYPTO_PAIRS[symbol]["name"],
+        "name": meta["name"],
+        "mcap": meta["mcap"],
         "dec": dec,
         "is_live": is_live,
         "curr_p": round(curr_p, dec),
         "chg_pct": round(chg_pct, 2),
+        "buy_price": round(buy_price, dec),
+        "sell_price": round(sell_price, dec),
+        "buy_ratio": buy_ratio,
+        "sell_ratio": sell_ratio,
         "forecast_mid": round(forecast_mid, dec),
         "forecast_low": round(forecast_low, dec),
         "forecast_high": round(forecast_high, dec),
@@ -399,8 +416,8 @@ with st.sidebar:
     daily_target_usd = st.number_input("Mục tiêu lợi nhuận ngày (USDT):", min_value=1.0, max_value=1_000_000.0, value=20.0, step=5.0)
     realized_today_usd = st.number_input("Lợi nhuận đã ghi nhận hôm nay (USDT):", min_value=-100_000.0, max_value=1_000_000.0, value=0.0, step=5.0)
 
-st.title("⚡ Crypto Signal & Risk Engine (Không Biểu Đồ — Tối Ưu Tốc Độ 10s)")
-st.caption("Tập trung toàn bộ tài nguyên cho tín hiệu đa khung 10s, dự báo ngắn hạn, bộ lọc rủi ro cá nhân và tính khối lượng.")
+st.title("⚡ Crypto Signal & Risk Engine (Cập Nhật Liên Tục 10s)")
+st.caption("Tín hiệu đa khung 10s, dự báo ngắn hạn, bộ lọc rủi ro cá nhân, tính khối lượng và bảng phân bổ Top 10 vốn hóa.")
 
 interval_sec = 10 if auto_10s else None
 
@@ -420,7 +437,11 @@ def live_signal_engine(
     target_day: float,
     pnl_day: float,
 ):
-    res = analyze_symbol(symbol, tf, inv_horizon, cap_usdt, r_pct, lev, filter_on, sl_cap_pct, lev_cap, adx_floor)
+    all_analyses = {
+        sym: analyze_symbol(sym, tf, inv_horizon, cap_usdt, r_pct, lev, filter_on, sl_cap_pct, lev_cap, adx_floor)
+        for sym in CRYPTO_PAIRS
+    }
+    res = all_analyses[symbol]
     news_items = fetch_news_10s(symbol)
     dec = res["dec"]
     now_str = datetime.now().strftime("%H:%M:%S - %d/%m/%Y")
@@ -528,7 +549,7 @@ def live_signal_engine(
     st.subheader("📡 Radar Quét Đa Cặp Crypto (Cập Nhật 10s)")
     radar_rows = []
     for sym in CRYPTO_PAIRS:
-        item_res = analyze_symbol(sym, tf, inv_horizon, cap_usdt, r_pct, lev, filter_on, sl_cap_pct, lev_cap, adx_floor)
+        item_res = all_analyses[sym]
         radar_rows.append({
             "Cặp": sym,
             "Giá": f"{item_res['curr_p']:,.{item_res['dec']}f}",
@@ -542,6 +563,24 @@ def live_signal_engine(
             "Ngưỡng rủi ro": "Đạt" if item_res["risk_passed"] else "Vượt ngưỡng",
         })
     st.dataframe(pd.DataFrame(radar_rows), use_container_width=True, hide_index=True)
+
+    # 6. Bảng 10 đồng coin vốn hóa thị trường: Giá hiện tại, Giá mua, Giá bán, Tỷ trọng mua / bán
+    st.markdown("---")
+    st.subheader("🏆 Top 10 Coin Vốn Hóa Lớn — Giá Hiện Tại, Giá Mua/Bán & Tỷ Trọng Mua/Bán")
+    mcap_rows = []
+    for idx, sym in enumerate(CRYPTO_PAIRS, start=1):
+        item_res = all_analyses[sym]
+        d_c = item_res["dec"]
+        mcap_rows.append({
+            "Hạng": idx,
+            "Đồng coin": f"{item_res['name']} ({sym.replace('USDT', '')})",
+            "Vốn hóa thị trường": item_res["mcap"],
+            "Giá hiện tại": f"{item_res['curr_p']:,.{d_c}f}",
+            "Giá mua": f"{item_res['buy_price']:,.{d_c}f}",
+            "Giá bán": f"{item_res['sell_price']:,.{d_c}f}",
+            "Tỷ trọng mua / bán": f"Mua {item_res['buy_ratio']:.1f}% / Bán {item_res['sell_ratio']:.1f}%",
+        })
+    st.dataframe(pd.DataFrame(mcap_rows), use_container_width=True, hide_index=True)
 
 
 live_signal_engine(
