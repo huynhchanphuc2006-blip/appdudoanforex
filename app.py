@@ -44,7 +44,7 @@ st.markdown(
         padding: 16px 20px;
         margin-top: 10px;
         color: #E2E8F0;
-        line-height: 1.7;
+        line-height: 1.75;
     }
     .news-card {
         background-color: #0B1018;
@@ -296,11 +296,9 @@ def analyze_symbol(
     sl_dist = 1.5 * atr * min(h_mult, 1.8)
     sl_pct = (sl_dist / curr_p * 100.0) if curr_p > 0 else 0.0
 
-    # Giá mua & giá bán tham chiếu theo động lượng và biên ATR
     buy_price = max(min(curr_p, ema20) - 0.35 * atr, 0.0) if mom_score >= 0 else max(curr_p - 0.85 * atr, 0.0)
     sell_price = max(forecast_high, curr_p + 0.85 * atr) if mom_score >= 0 else max(curr_p + 0.35 * atr, 0.0)
 
-    # Tỷ trọng mua / bán (%) của từng đồng coin (tổng luôn 100%)
     buy_ratio = float(np.clip(50.0 + 0.40 * mom_score, 15.0, 85.0))
     sell_ratio = round(100.0 - buy_ratio, 1)
     buy_ratio = round(buy_ratio, 1)
@@ -416,8 +414,8 @@ with st.sidebar:
     daily_target_usd = st.number_input("Mục tiêu lợi nhuận ngày (USDT):", min_value=1.0, max_value=1_000_000.0, value=20.0, step=5.0)
     realized_today_usd = st.number_input("Lợi nhuận đã ghi nhận hôm nay (USDT):", min_value=-100_000.0, max_value=1_000_000.0, value=0.0, step=5.0)
 
-st.title("⚡ Crypto Signal & Risk Engine (Cập Nhật Liên Tục 10s)")
-st.caption("Tín hiệu đa khung 10s, dự báo ngắn hạn, bộ lọc rủi ro cá nhân, tính khối lượng và bảng phân bổ Top 10 vốn hóa.")
+st.title("⚡ Crypto Signal & Risk Terminal (Top 10 Vốn Hóa — Cập Nhật 10s)")
+st.caption("Không biểu đồ nặng nề • Tập trung tín hiệu đa khung 10s, dự báo ngắn hạn, bộ lọc rủi ro cá nhân, tính khối lượng và bảng phân bổ.")
 
 interval_sec = 10 if auto_10s else None
 
@@ -544,7 +542,7 @@ def live_signal_engine(
                 unsafe_allow_html=True,
             )
 
-    # 5. Bảng radar quét toàn bộ danh sách coin
+    # 5. Bảng radar quét toàn bộ danh sách Top 10 coin
     st.markdown("---")
     st.subheader("📡 Radar Quét Đa Cặp Crypto (Cập Nhật 10s)")
     radar_rows = []
@@ -564,13 +562,16 @@ def live_signal_engine(
         })
     st.dataframe(pd.DataFrame(radar_rows), use_container_width=True, hide_index=True)
 
-    # 6. Bảng 10 đồng coin vốn hóa thị trường: Giá hiện tại, Giá mua, Giá bán, Tỷ trọng mua / bán
+    # 6. Bảng 10 đồng coin vốn hóa thị trường: Giá hiện tại, Giá mua, Giá bán, Tỷ trọng mua / bán & Vốn phân bổ
     st.markdown("---")
     st.subheader("🏆 Top 10 Coin Vốn Hóa Lớn — Giá Hiện Tại, Giá Mua/Bán & Tỷ Trọng Mua/Bán")
     mcap_rows = []
+    base_slot_usd = cap_usdt / max(len(CRYPTO_PAIRS), 1)
     for idx, sym in enumerate(CRYPTO_PAIRS, start=1):
         item_res = all_analyses[sym]
         d_c = item_res["dec"]
+        buy_alloc_usd = base_slot_usd * (item_res["buy_ratio"] / 100.0)
+        sell_alloc_usd = base_slot_usd * (item_res["sell_ratio"] / 100.0)
         mcap_rows.append({
             "Hạng": idx,
             "Đồng coin": f"{item_res['name']} ({sym.replace('USDT', '')})",
@@ -579,6 +580,7 @@ def live_signal_engine(
             "Giá mua": f"{item_res['buy_price']:,.{d_c}f}",
             "Giá bán": f"{item_res['sell_price']:,.{d_c}f}",
             "Tỷ trọng mua / bán": f"Mua {item_res['buy_ratio']:.1f}% / Bán {item_res['sell_ratio']:.1f}%",
+            "Vốn phân bổ Mua / Bán": f"${buy_alloc_usd:,.1f} / ${sell_alloc_usd:,.1f}",
         })
     st.dataframe(pd.DataFrame(mcap_rows), use_container_width=True, hide_index=True)
 
